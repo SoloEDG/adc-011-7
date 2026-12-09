@@ -13,7 +13,21 @@ Python 3 标准库数值实验台。五个职责模块为 `sequences`（变长�
 
 `durable` 另提供基于本地 SQLite 的贡献接纳与原子提交；同一批次在进程重开后可继续接纳未完成贡献，已提交结果和同内容重送保持一致。它是可重复的本机恢复基线，不模拟跨机器网络或优化器状态迁移。
 
+`provenance` 是在 `durable` 之上的配置溯源层，回答“两份不同实验配置的贡献被标成同一批次时，数值到底来自哪里”。`ExperimentConfig` 把一次步骤的全部取值依据固化为一个 SHA-256 指纹：批次身份与实验名、微批编号到样本的切分、**提交时模型状态**（`step/weight/velocity`，即参数与动量初值）、优化器（学习率/动量）、**有效 Token 口径**（`valid-mask@v1` 只计 `valid=True` 槽位，与 `loss.evaluate` 逐位一致；`all-positions@v1` 为对照口径）以及**样本清单**（有序样本键 + 每条样本 values/targets/valid 的载荷摘要，整单摘要入指纹）。每份 `ProvenancedContribution` 携带 `Provenance` 声明；`ProvenanceCoordinator` 在同一 SQLite 事务内核对配置指纹、微批编号、重送摘要，并**按权威配置重新计算该微批统计量**做交叉验证。配置轴不一致抛 `ConfigurationConflictError`（带叶子级 `differences`，可直接看到是模型权重、Token 口径还是样本清单冲突），冲突提交回滚、不落贡献行，同时在独立事务写入 `prov_rejections` 审计日志；步骤未凑齐或校验不过时不写 `prov_batches.commit_json`，因此整步的参数与动量都不会更新。凑齐后在同一事务内完成 token 加权归约、动量更新，并与正确来源的完整批次参考（`momentum_reference`，等价于 `training.advance` 对整批单微批的推进）比对，误差超阈抛 `ReferenceVerificationError` 并回滚；通过的 `StepCommit` 同时保存更新后的参数、动量和参考误差。`audit()`/`contribution_record()`/`database_audit()` 可在重开进程后逐份核查模型状态、Token 口径、样本清单与拒收记录；构造时用不同配置重开同一 `(batch_id, attempt)` 同样冲突，可用 `attempt=`/`next_attempt()` 在保留旧尝试审计的前提下开新尝试恢复。
+
+`python3 demo_provenance.py` 用固定小样本现场演示乱序贡献（含末尾空批）、相同内容重送、跨配置冲突拒收与恢复、逐份溯源表，以及通过子进程 `tests/restart_driver.py` 完成的真实进程重开。`tests/test_provenance.py` 共 17 个用例覆盖上述行为、并行提交原子性、三条冲突轴、篡改统计、整步参数/动量不更新、新尝试恢复与子进程重启；`python3 -m unittest discover -s tests -v` 现共 29 个用例全部通过。
+
 `python3 bench_durable.py` 在同一组 100 份贡献上比较内存与持久提交，逐轮核对完整批次结果，并记录耗时、Python 跟踪内存及数据库文件大小。持久路径的写入成本在当前机器上明显高于内存路径，后续预算须据真实负载单独标定。
+
+`python3 bench_provenance.py` 以同一组 100 份贡献（100 个单样本微批、166 个有效 Token）为负载，把 `memory`（`Coordinator`）、`durable`（`DurableCoordinator`）、`provenance`（`ProvenanceCoordinator`）三条接纳路径放在同一乱序序列（固定种子洗牌，第 51 个到达的微批作为冲突受害者）下比较接纳延迟、持久体积与拒收后恢复成本；负载跑 7 轮、冲突场景跑 5 轮，输出 JSON。在本机（Python 3.11.2、SQLite 3.40.1、容器内）一次典型结果：
+
+| 路径 | 100 份接纳+提交总耗时中位数（7 轮区间） | 单提交 p50 / p95 / max | 持久文件 | 文本载荷 |
+| --- | ---: | ---: | ---: | ---: |
+| memory | 0.17 ms（0.2 全轮） | 0.001 / 0.001 / 0.02 ms | 0 B | 0 B |
+| durable | 201.7 ms（190.0–216.3 ms） | 1.81 / 2.74 / 6.50 ms | 48 KiB（49,152 B） | 25,778 B |
+| provenance | 239.4 ms（225.2–272.3 ms） | 2.18 / 3.68 / 12.39 ms | 140 KiB（143,360 B，约 2.9×） | 88,573 B |
+
+冲突恢复方面，旧两档没有配置指纹：权重=2.0 的异配置贡献作为“新微批”被静默接纳（约 2 ms/份），直到正确来源重送同一 `part_id` 才因摘要冲突被拒（该次校验仅约 0.06 ms），而中毒行无法原地更正，`durable` 只能弃库并用正确来源重跑全部 100 份，恢复成本中位数约 201.5 ms（5 轮 187–205 ms，与一次完整持久负载同量级）；`provenance` 在冲突首次提交时即拒绝（拒收延迟中位数约 2.8 ms，5 轮 2.1–3.8 ms，含来源重算与独立拒收日志事务），坏行不落库，随后只需补正确受害者与剩余 49 份并提交、重开核对，恢复成本中位数约 99.3 ms（5 轮 92–116 ms），且每次拒收都有带配置差异的持久记录。`provenance` 负载提交结果与正确来源完整批次参考的最大误差为 0.0。耗时随机器与调度波动明显（更早一轮受环境抖动影响，durable 总耗时曾到 513 ms、单提交出现 126 ms 尖峰），预算与容量须以目标机器重跑本脚本标定；140 KiB 的文件体积换来的是每份提交可核查的模型状态、Token 口径与样本清单。
 
 `training` 增加多步动量参考；同一批样本按不同微批与设备切分，每步的参数、动量及消耗的样本身份可逐步对照。它仍只在内存中运行，尚无多参数分片或持久优化器状态。
 
